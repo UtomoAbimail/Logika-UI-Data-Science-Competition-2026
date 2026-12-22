@@ -16,8 +16,6 @@ The metric is the **Kolmogorov–Smirnov (KS)** statistic, so only the *ranking*
 
 ## Approach
 
-![Pipeline](docs/pipeline.png)
-
 1. **Point-in-time features only.** Every feature uses data available before `decision_datetime`.
    Repayment records are rebuilt to their status at decision time, not their latest status.
 2. **Feature engineering (345 columns).** Bureau, repayment, account, e-commerce and previous-application
@@ -27,28 +25,37 @@ The metric is the **Kolmogorov–Smirnov (KS)** statistic, so only the *ranking*
    - `z_` spending bursts just before applying.
    - `q_` clean repayment-behaviour summaries.
    - `mk_` **delinquency chain**: a Markov view of repayment that separates "starts missing payments"
-     from "never catches up" (+0.004 KS).
+     from "never catches up" (+0.0036 KS).
 3. **Models.** LightGBM (including Optuna-tuned settings), XGBoost, CatBoost, MLPs, and a hybrid neural net that
    reads raw purchase, installment and account sequences. Each runs 5 folds × 2–6 seeds. Two LightGBM models also
    train on **81,745 past loans**, each with features rebuilt as of that loan's own decision time.
 4. **Blend.** Turn each prediction into a rank, average within six model groups with fixed weights, then apply an
    honest per-fold **month correction** (logistic regression on `z + z² + month`).
-5. **Submission choice.** The public LB scores only ~9,000 rows. Bootstrap simulation put its noise at about
-   ±0.007, which is larger than the gaps between the final blends. So the final pick followed 5-fold CV on
+5. **Submission choice.** The public LB scores only ~9,000 rows. Its random noise is about
+   ±0.001–0.007, which is larger than the gaps between the final blends. So the final pick followed 5-fold CV on
    70,000 rows, not public-LB moves.
 
 ## Score journey
 
-![Public leaderboard by version](docs/lb_journey.png)
+| Version | Main change | Public LB |
+|:--|:--|--:|
+| v1 | baseline LightGBM, 134 features | 0.53306 |
+| v11 | + price index and spending bursts, 5 models | 0.55838 |
+| v13 | + repayment summaries, 12 models | 0.56081 |
+| v15 | + pseudo-labels | 0.56285 |
+| v17 | + delinquency chain | 0.56314 |
+| v20 | + hybrid NN on v17 features | 0.56341 |
+| v24 | + Optuna LightGBM and CatBoost | **0.56511** |
+| v37 | v24 + month correction (backup pick) | 0.56451 |
+| **v45** | past-loan models, 6 seeds (final pick) | 0.56386 |
 
-About 80% of the total gain came from a single feature idea, the price index (v1 → v11). After v24, around 45 more
-experiments (extra seeds, blends, monotone constraints, past-loan models) raised CV by +0.002 but did not move the
-public LB.
+Most of the gain came between v1 and v11, when the price index and spending-burst features were added. After v24, later blends
+(extra seeds, month correction, past-loan models) raised CV from 0.5287 to 0.5308 but did not move the public LB.
 
 ## Lessons learned
 
-- **New signal beats model complexity.** The ensemble added the last ~0.002. The ~0.01 gap to the top was most
-  likely a signal we never found, not blending.
+- **New signal beats model complexity.** The price index alone gave about +0.02 KS, while the late
+  ensemble work raised CV by about 0.002.
 - **Compare like with like.** Totals hid the price signal. Compare each value with its category, the customer's own
   history, similar customers and the same time period, and do it for every table early.
 - **Check time effects on day one.** Seasonality only surfaced late because dates were left out from the start.
@@ -56,18 +63,15 @@ public LB.
 - **Re-tune when features change a lot**, and screen ideas cheaply (one model, two seeds) before building around
   them.
 
-A full retrospective with diagrams, in Indonesian, is in [docs/Belajar_Logika_UI_2026.pdf](docs/Belajar_Logika_UI_2026.pdf).
+## Files
 
-## Repository layout
+| File | What it is |
+|:--|:--|
+| `final_pipeline.ipynb` | the whole chain from raw CSVs to submission, in 12 stages, with the output of the final blend |
+| `requirements.txt` | package versions used during the competition (Python 3.12) |
 
-```text
-final_pipeline.ipynb    the whole chain from raw CSVs to submission, in 12 stages (with outputs from the final run)
-src/                    the per-stage scripts the notebook is built from
-tools/build_notebook.py regenerates final_pipeline.ipynb from src/
-docs/                   figures and the Indonesian retrospective PDF
-data/                   put the competition CSVs here (not included)
-output/                 features, out-of-fold/test predictions and submissions are written here
-```
+The notebook contains the code of every stage script inline. Its notes mention a `src/` folder with the same
+scripts as separate files; that folder is not in this repo. `data/` and `output/` are created locally.
 
 ## How to run
 
@@ -80,39 +84,7 @@ The competition data is **not included**: it belongs to the organizers. Put thes
 pip install -r requirements.txt
 ```
 
-**Option 1: the notebook.** Open `final_pipeline.ipynb` with the repo root as the working directory and run all cells.
-Each stage is skipped when its output files already exist in `output/`. A full run from raw data is estimated at
-10–15 hours on a 28-thread CPU; the neural nets run on CPU.
-
-**Option 2: the scripts**, from the repo root, in this order:
-
-```bash
-python src/model_src.py
-python src/model_v3_src.py
-python src/features_v8_burst_src.py
-python src/features_v9_price_src.py
-python src/features_v14_repay_src.py
-python src/features_v17_markov_src.py
-python src/features_v12_anchor_src.py
-python src/features_v43_q_anchor_src.py
-python src/features_v43_mk_anchor_src.py
-python src/seq_build_src.py
-python src/model_v11_src.py
-python src/model_v13_src.py
-python src/model_v15_src.py
-python src/seq_model_src.py hybrid all
-python src/model_v17_src.py
-python src/seq_model_v17_src.py hybrid all
-python src/model_v24_src.py opt117 opt115
-python src/model_v24_cat_src.py cat_d4 cat_d5 cat_lg
-python src/model_v44_hist_src.py opt117
-python src/model_v44_hist_src.py d2opt
-SEEDS=1,2,3 python src/model_v44_hist_src.py opt117
-SEEDS=1,2,3 python src/model_v44_hist_src.py d2opt
-```
-
-The final blend (stage 12) lives in the last code cell of the notebook. With all stage outputs in `output/`, the
-notebook skips every stage and only runs the blend, in about a minute.
-
-**Reproducibility check.** Running the notebook on the saved stage outputs reproduces both final submissions
-exactly, and re-running a feature script from raw data reproduces its saved feature file.
+Open `final_pipeline.ipynb` with the repo root as the working directory and run all cells. Features, out-of-fold
+and test predictions, and the submissions are written to `output/`. Each stage is skipped when its output files
+already exist there, so a second run only does the final blend (stage 12, about a minute). A full run from raw
+data is estimated at 10–15 hours.
